@@ -1,6 +1,6 @@
 """
-ZESTO v6.6 — Ultimate Anti-Nuke & Server Restore Bot (discord.py 2.4+)
-FIX: Hardcoded guild sync sa 1587430308926718025 + Flask health check para sa Render
+ZESTO v6.7 — Ultimate Anti-Nuke & Server Restore Bot (discord.py 2.4+)
+FIX: discord.Permissions(administrator=True) para mawala ang flag_value error
 """
 
 import os
@@ -278,9 +278,13 @@ async def ensure_guardian(guild: discord.Guild) -> Optional[discord.Role]:
         role = discord.utils.get(guild.roles, name="ZESTO GUARDIAN")
         if role is None:
             try:
+                # FIX: gumamit ng Permissions(administrator=True) kaysa Permissions.administrator
+                perms = discord.Permissions(administrator=True)
                 role = await guild.create_role(
-                    name="ZESTO GUARDIAN", permissions=discord.Permissions.administrator,
-                    hoist=True, mentionable=False, reason="ZESTO guardian auto-create")
+                    name="ZESTO GUARDIAN",
+                    permissions=perms,
+                    hoist=True, mentionable=False,
+                    reason="ZESTO guardian auto-create")
             except discord.HTTPException as e:
                 log.warning("guardian create failed: %s", e)
                 return None
@@ -293,7 +297,8 @@ async def ensure_guardian(guild: discord.Guild) -> Optional[discord.Role]:
     else:
         if not role.permissions.administrator:
             try:
-                await role.edit(permissions=discord.Permissions.administrator,
+                perms = discord.Permissions(administrator=True)
+                await role.edit(permissions=perms,
                                 reason="ZESTO guardian restore")
             except discord.HTTPException:
                 pass
@@ -477,7 +482,7 @@ async def handle_action(guild: discord.Guild, actor: Optional[discord.abc.User],
 
 @bot.event
 async def on_ready():
-    log.info("ZESTO v6.6 online as %s", bot.user)
+    log.info("ZESTO v6.7 online as %s", bot.user)
 
     for g in bot.guilds:
         try:
@@ -500,7 +505,7 @@ async def on_ready():
         except Exception as e:
             log.warning("Sync failed sa guild %s: %s", GUILD_ID, e)
     else:
-        log.warning("Hindi nahanap ang guild %s — siguraduhing nasa server ang bot", GUILD_ID)
+        log.warning("Hindi nahanap ang guild %s", GUILD_ID)
 
     # Sync din sa lahat ng guilds
     for g in bot.guilds:
@@ -887,7 +892,7 @@ async def status_cmd(interaction: discord.Interaction):
         guild = interaction.guild
         st = get_state(guild)
         cfg = st.cfg
-        embed = discord.Embed(title="🛡️ ZESTO v6.6 Status", color=0x3498DB)
+        embed = discord.Embed(title="🛡️ ZESTO v6.7 Status", color=0x3498DB)
         embed.add_field(name="Raid mode", value="ON 🔒" if cfg.raid_mode else "off", inline=True)
         embed.add_field(name="Freeze", value="ON ❄️" if cfg.freeze else "off", inline=True)
         embed.add_field(name="Panic", value="ON 🚨" if cfg.panic else "off", inline=True)
@@ -1093,7 +1098,7 @@ async def help_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
     try:
         await interaction.followup.send(
-            "**ZESTO v6.6 Commands**\n"
+            "**ZESTO v6.7 Commands**\n"
             "`/setup` `/status` `/raid` `/freeze` `/panic` `/panic_off`\n"
             "`/autopunish` `/autosnapshot` `/backup` `/restore`\n"
             "`/undoall` `/suspects` `/vault` `/logs` `/nukeattempts`\n"
