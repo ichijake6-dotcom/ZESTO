@@ -1,10 +1,11 @@
 """
-ZESTO v10.0 — Ultimate Anti-Nuke + Channel Design Protection + PIN-Protected Changes
-- Channel Design Baseline + Diff Detection
-- PIN-Protected Channel Changes (auto-kick if wrong/missing PIN)
-- Auto-Kick on Unauthorized Channel Delete/Create/Modify
+ZESTO v12.0 — Ultimate Anti-Nuke + Fixed Backup/Restore + Complete Channel Logging
+- FIXED: Backup auto-save sa bawat channel op + vault upload
+- FIXED: Complete channel logging (create/delete/modify) kahit whitelisted/staff
+- FIXED: Restore force-restore design sa existing channels + recreate missing
+- Whitelist-gated channel operations + PIN-protected whitelist
+- Channel design baseline + diff detection + PIN-protected changes
 - Owner Lock, Safe Mode, Recovery Mode, Anti-Self-Nuke
-- Vault auto-setup, Unknown role giver detection, Bot self-defense
 """
 
 import os
@@ -85,7 +86,6 @@ class GuildConfig:
     auto_lock_on_nuke: bool = True
     require_pin_for_destructive: bool = True
     backup_before_admin_action: bool = True
-    # v10.0 — channel design protection
     design_protection: bool = True
     design_kick_on_change: bool = True
     design_kick_on_delete: bool = True
@@ -93,6 +93,14 @@ class GuildConfig:
     design_pin_required: bool = True
     design_max_pin_attempts: int = 3
     design_auto_restore: bool = True
+    whitelist_only_channels: bool = True
+    whitelist_pin_required: bool = True
+    auto_remove_roles_on_channel_op: bool = True
+    admin_bypass_channel_ops: bool = False
+    whitelist_pin_attempts: int = 3
+    # v12.0 — auto backup on channel ops
+    auto_backup_on_channel_op: bool = True
+    backup_to_vault: bool = True
 
     @classmethod
     def load(cls, path: str, gid: int) -> "GuildConfig":
@@ -113,6 +121,7 @@ class GuildConfig:
             log.warning("save failed: %s", e)
 
 CONFIG_PATH = "zesto_config.json"
+BACKUP_DIR = "backups"
 
 # ------------------------------------------------------------- utilities ---
 
@@ -141,6 +150,11 @@ def is_locked_admin(member: Optional[discord.Member], cfg: GuildConfig) -> bool:
 
 def is_blacklisted(member: Optional[discord.Member], cfg: GuildConfig) -> bool:
     return member is not None and member.id in cfg.blacklist
+
+def is_whitelisted(member: Optional[discord.Member], cfg: GuildConfig) -> bool:
+    if member is None:
+        return False
+    return member.id in cfg.whitelist
 
 def account_age_days(member: discord.Member) -> float:
     try:
@@ -190,7 +204,6 @@ class Journal:
         return out
 
 def channel_design(c: discord.abc.GuildChannel) -> dict:
-    """Full channel design fingerprint for diff detection."""
     try:
         overwrites = {str(k.id): (str(k.type), v.deny.value, v.allow.value)
                       for k, v in c.permission_overwrites.items()}
@@ -217,7 +230,6 @@ def channel_snapshot(c: discord.abc.GuildChannel) -> dict:
     return d
 
 def design_diff(old: dict, new: dict) -> list:
-    """Return list of changed fields between two channel designs."""
     changes = []
     for k in ("name", "topic", "nsfw", "slowmode", "position", "category",
               "overwrites", "bitrate", "user_limit", "type"):
@@ -264,11 +276,16 @@ class GuildState:
     pending_actions: dict = field(default_factory=dict)
     last_owner_action: float = 0.0
     recovery_snapshot: Optional[dict] = None
-    # v10.0 — channel design baseline
-    channel_designs: dict = field(default_factory=dict)  # channel_id -> design dict
-    pending_pin: dict = field(default_factory=dict)  # user_id -> {action, channel_id, ts, attempts}
-    pin_attempts: dict = field(default_factory=dict)  # user_id -> count
+    channel_designs: dict = field(default_factory=dict)
+    pending_pin: dict = field(default_factory=dict)
+    pin_attempts: dict = field(default_factory=dict)
     kicked_design: set = field(default_factory=set)
+    pending_whitelist_pin: dict = field(default_factory=dict)
+    whitelist_pin_attempts: dict = field(default_factory=dict)
+    channel_op_blocked: set = field(default_factory=set)
+    # v12.0 — backup tracking
+    last_channel_backup: float = 0.0
+    backup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def bucket(self, key: str, limit: int) -> RateBucket:
         if key not in self.buckets:
@@ -324,6 +341,9 @@ LOG_TYPES = {
     "message": "💬 Message event",
     "role": "🎭 Role change",
     "channel": "📺 Channel change",
+    "channelcreate": "📺 Channel created",
+    "channeldelete": "🗑️ Channel deleted",
+    "channelmodify": "✏️ Channel modified",
     "webhook": "🔗 Webhook change",
     "ban": "🔨 Ban/kick/timeout",
     "raid": "🚨 Raid / lockdown",
@@ -348,11 +368,16 @@ LOG_TYPES = {
     "designkick": "👢 Design kick",
     "designrestore": "♻️ Design restore",
     "designlock": "🔐 Design lock",
+    "channelop": "🚪 Channel operation",
+    "unauthorizedchannel": "🚫 Unauthorized channel op",
+    "whitelist": "✅ Whitelist change",
+    "backup": "💾 Backup",
 }
 
 class LogSystem:
     def __init__(self):
         os.makedirs("logs", exist_ok=True)
+        os.makedirs(BACKUP_DIR, exist_ok=True)
 
     def write(self, guild, ltype, title, desc, actor=None):
         rec = {"t": time.time(), "guild": guild.id, "type": ltype,
@@ -382,6 +407,12 @@ LOGS = LogSystem()
 
 def guess_type(embed) -> str:
     t = (embed.title or "").lower()
+    if "channel created" in t: return "channelcreate"
+    if "channel deleted" in t: return "channeldelete"
+    if "channel modified" in t or "design change" in t: return "channelmodify"
+    if "whitelist" in t: return "whitelist"
+    if "unauthorized channel" in t: return "unauthorizedchannel"
+    if "channel op" in t or "channel operation" in t: return "channelop"
     if "design kick" in t: return "designkick"
     if "design restore" in t: return "designrestore"
     if "design lock" in t: return "designlock"
@@ -399,6 +430,7 @@ def guess_type(embed) -> str:
     if "nuke" in t: return "nuke"
     if "undo" in t: return "undo"
     if "restore" in t: return "restore"
+    if "backup" in t: return "backup"
     if "raid" in t or "lockdown" in t or "panic" in t: return "raid"
     if "guardian" in t or "self-defense" in t or "vault" in t: return "security"
     if "permission" in t: return "permission"
@@ -569,6 +601,21 @@ async def quarantine(guild: discord.Guild, member: discord.Member, cfg: GuildCon
     except (discord.Forbidden, discord.HTTPException):
         return False
 
+async def remove_all_roles(guild: discord.Guild, member: discord.Member,
+                           reason: str) -> int:
+    st = get_state(guild)
+    cfg = st.cfg
+    removed = 0
+    try:
+        roles = [r for r in member.roles
+                 if not r.is_default() and r.id != cfg.guardian_role_id]
+        if roles:
+            await member.remove_roles(*roles, reason=reason)
+            removed = len(roles)
+    except (discord.Forbidden, discord.HTTPException) as e:
+        log.warning("remove_all_roles failed: %s", e)
+    return removed
+
 # ------------------------------------ channel design protection ---
 
 def check_pin(pin: str, cfg: GuildConfig) -> bool:
@@ -577,6 +624,44 @@ def check_pin(pin: str, cfg: GuildConfig) -> bool:
         return False
     return sha256(pin) == stored
 
+def can_do_channel_op(member: Optional[discord.Member], cfg: GuildConfig) -> bool:
+    if member is None:
+        return False
+    if member.id == member.guild.owner_id:
+        return True
+    if is_whitelisted(member, cfg):
+        return True
+    if cfg.admin_bypass_channel_ops and member.guild_permissions.administrator:
+        return True
+    return False
+
+async def punish_unauthorized_channel_op(guild: discord.Guild,
+                                          actor: discord.Member,
+                                          action: str,
+                                          channel_name: str):
+    st = get_state(guild)
+    cfg = st.cfg
+    removed = await remove_all_roles(
+        guild, actor,
+        reason=f"ZESTO: unauthorized channel {action} (#{channel_name})")
+    st.suspects.setdefault(actor.id, {"since": now(), "actions": 0})
+    st.suspects[actor.id]["actions"] += 1
+    st.evidence.append({
+        "t": time.time(), "actor": actor.id,
+        "desc": f"unauthorized channel {action}: #{channel_name}"})
+    await alert_admins(guild, red_embed(
+        "🚫 UNAUTHORIZED CHANNEL OP",
+        f"**Actor:** {actor.mention} (`{actor.id}`)\n"
+        f"**Action:** {action} channel `#{channel_name}`\n"
+        f"**Whitelisted?** ❌ No\n"
+        f"**Roles removed:** {removed}\n"
+        f"**Status:** Auto-quarantined (lahat ng roles tinanggal)."))
+    await log_event(guild, red_embed(
+        "🚫 CHANNEL OP BLOCKED",
+        f"{actor.mention} ay nag-{action} ng channel `#{channel_name}` "
+        f"ng hindi whitelisted. {removed} roles tinanggal."))
+    return removed
+
 async def restore_channel_design(guild: discord.Guild, channel_id: int,
                                   design: dict) -> bool:
     ch = guild.get_channel(channel_id)
@@ -584,7 +669,7 @@ async def restore_channel_design(guild: discord.Guild, channel_id: int,
         return False
     try:
         kwargs = {}
-        if "name" in design:
+        if "name" in design and design["name"]:
             kwargs["name"] = design["name"]
         if "topic" in design and isinstance(ch, discord.TextChannel):
             kwargs["topic"] = design["topic"]
@@ -603,7 +688,9 @@ async def restore_channel_design(guild: discord.Guild, channel_id: int,
             for k, v in design["overwrites"].items():
                 try:
                     target_id = int(k)
-                    target = guild.get_channel(target_id) or guild.get_member(target_id) or guild.get_role(target_id)
+                    target = (guild.get_channel(target_id)
+                              or guild.get_member(target_id)
+                              or guild.get_role(target_id))
                     if target:
                         ow[target] = discord.PermissionOverwrite(
                             deny=discord.Permissions(v[1]),
@@ -622,7 +709,6 @@ async def restore_channel_design(guild: discord.Guild, channel_id: int,
 async def kick_on_design_change(guild: discord.Guild, actor: discord.Member,
                                  channel: discord.abc.GuildChannel,
                                  changes: list, reason: str):
-    """Kick the actor if they changed channel design without PIN."""
     st = get_state(guild)
     cfg = st.cfg
     if actor.id in st.kicked_design:
@@ -646,23 +732,17 @@ async def kick_on_design_change(guild: discord.Guild, actor: discord.Member,
 async def request_pin_for_design(guild: discord.Guild, actor: discord.Member,
                                   channel: discord.abc.GuildChannel,
                                   changes: list) -> bool:
-    """Prompt PIN via DM or channel. Returns True if PIN provided correctly."""
     st = get_state(guild)
     cfg = st.cfg
     if not cfg.design_pin_required:
         return True
     if not (cfg.panic_pin_hash or PANIC_PIN_HASH):
         return True
-
-    # If actor is bot or bot itself, allow
     if actor.id == guild.me.id or actor.bot:
         return True
-
-    # Owner bypass? No — PIN required even for owner unless whitelisted
     if actor.id in cfg.whitelist:
         return True
 
-    # Record pending PIN request
     st.pending_pin[actor.id] = {
         "action": "design",
         "channel_id": channel.id,
@@ -670,26 +750,21 @@ async def request_pin_for_design(guild: discord.Guild, actor: discord.Member,
         "ts": time.time(),
         "attempts": st.pin_attempts.get(actor.id, 0),
     }
-
-    # Try DM
     try:
         await actor.send(
             f"🔑 **ZESTO PIN Required**\n"
             f"May nag-change ng design ng channel **#{channel.name}** "
             f"({', '.join(changes)}).\n"
-            f"Kung ikaw ito, i-reply ang PIN sa DM na ito: `/pin <PIN>`\n"
-            f"⚠️ Kung mali ang PIN o walang reply in 60s → auto-kick.")
+            f"Kung ikaw ito, i-reply ang PIN: `/pin <PIN>`\n"
+            f"⚠️ Kung mali ang PIN o walang reply → auto-kick.")
     except discord.HTTPException:
         pass
-
-    # Also notify in channel
     try:
         await channel.send(
             f"🔑 {actor.mention} — PIN required para sa design change. "
             f"Mag-reply ng PIN sa DM ng bot.", delete_after=10)
     except discord.HTTPException:
         pass
-
     return False
 
 async def handle_pin_submission(guild: discord.Guild, actor: discord.Member,
@@ -720,6 +795,377 @@ async def handle_pin_submission(guild: discord.Guild, actor: discord.Member,
                 pass
             st.pin_attempts[actor.id] = 0
         return False
+
+async def handle_whitelist_pin(guild: discord.Guild, actor: discord.Member,
+                                target_id: int, pin: str) -> bool:
+    st = get_state(guild)
+    cfg = st.cfg
+    attempts = st.whitelist_pin_attempts.get(actor.id, 0)
+    if check_pin(pin, cfg):
+        st.whitelist_pin_attempts[actor.id] = 0
+        st.pending_whitelist_pin.pop(actor.id, None)
+        if target_id not in cfg.whitelist:
+            cfg.whitelist.append(target_id)
+            save_state(guild)
+        await log_event(guild, green_embed(
+            "✅ WHITELIST ADDED (PIN verified)",
+            f"**Target:** <@{target_id}>\n**By:** {actor.mention}\n"
+            f"**PIN:** ✅ verified"))
+        return True
+    else:
+        attempts += 1
+        st.whitelist_pin_attempts[actor.id] = attempts
+        if attempts >= cfg.whitelist_pin_attempts:
+            await alert_admins(guild, red_embed(
+                "🚫 WHITELIST PIN ATTEMPTS EXCEEDED",
+                f"{actor.mention} — {attempts} maling PIN attempt sa whitelist. "
+                f"Auto-kick + lock."))
+            await lock_admin_account(guild, actor, "Whitelist PIN attempts exceeded",
+                                     f"{attempts} wrong PIN attempts")
+            try:
+                await actor.kick(reason="ZESTO: whitelist PIN attempts exceeded")
+            except discord.HTTPException:
+                pass
+            st.whitelist_pin_attempts[actor.id] = 0
+        return False
+
+# ------------------------------------ backup / restore (FIXED) ---
+
+async def make_backup(guild: discord.Guild, upload: bool = True) -> dict:
+    """Full backup — channels, roles, emojis, stickers + upload sa vault."""
+    st = get_state(guild)
+    cfg = st.cfg
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+
+    channels = []
+    for c in guild.channels:
+        if isinstance(c, (discord.TextChannel, discord.VoiceChannel, discord.CategoryChannel)):
+            try:
+                overwrites = {}
+                for k, v in c.permission_overwrites.items():
+                    try:
+                        overwrites[str(k.id)] = [str(k.type), v.deny.value, v.allow.value]
+                    except Exception:
+                        pass
+                channels.append({
+                    "id": c.id,
+                    "name": c.name,
+                    "type": str(c.type),
+                    "position": getattr(c, "position", 0),
+                    "category": c.category.id if getattr(c, "category", None) else None,
+                    "topic": getattr(c, "topic", None),
+                    "nsfw": getattr(c, "nsfw", False),
+                    "slowmode": getattr(c, "slowmode_delay", 0),
+                    "overwrites": overwrites,
+                    "bitrate": getattr(c, "bitrate", None),
+                    "user_limit": getattr(c, "user_limit", None),
+                })
+            except Exception as e:
+                log.warning("channel backup failed: %s", e)
+
+    roles = []
+    for r in guild.roles:
+        if r.is_default() or r.id == cfg.guardian_role_id:
+            continue
+        try:
+            roles.append({
+                "id": r.id,
+                "name": r.name,
+                "color": str(r.color),
+                "hoist": r.hoist,
+                "permissions": r.permissions.value,
+                "position": r.position,
+                "mentionable": r.mentionable,
+            })
+        except Exception as e:
+            log.warning("role backup failed: %s", e)
+
+    emojis = []
+    for e in guild.emojis:
+        try:
+            emojis.append({"name": e.name, "url": str(e.url), "id": e.id})
+        except Exception:
+            pass
+
+    stickers = []
+    for s in guild.stickers:
+        try:
+            stickers.append({"name": s.name, "url": str(s.url), "id": s.id})
+        except Exception:
+            pass
+
+    data = {
+        "guild_id": guild.id,
+        "guild_name": guild.name,
+        "t": time.time(),
+        "channels": channels,
+        "roles": roles,
+        "emojis": emojis,
+        "stickers": stickers,
+        "categories": [
+            {"id": c.id, "name": c.name, "position": c.position,
+             "overwrites": {str(k.id): [str(k.type), v.deny.value, v.allow.value]
+                            for k, v in c.permission_overwrites.items()}}
+            for c in guild.categories
+        ],
+    }
+    path = f"{BACKUP_DIR}/backup_{guild.id}.json"
+    json.dump(data, open(path, "w"), indent=2)
+
+    # Also save design baseline
+    await snapshot_designs(guild, silent=True)
+
+    # Upload sa vault backup channel
+    if upload and cfg.backup_to_vault and cfg.vault_backup_channel_id:
+        bch = guild.get_channel(cfg.vault_backup_channel_id)
+        if bch:
+            try:
+                with open(path, "rb") as f:
+                    await bch.send(
+                        content=f"💾 **Backup** — {len(channels)} channels, "
+                                f"{len(roles)} roles, {len(emojis)} emojis "
+                                f"({time.strftime('%Y-%m-%d %H:%M:%S')})",
+                        file=discord.File(f, filename=f"backup_{guild.id}.json"))
+            except discord.HTTPException as e:
+                log.warning("vault backup upload failed: %s", e)
+
+    st.last_backup = time.time()
+    return {"channels": len(channels), "roles": len(roles),
+            "emojis": len(emojis), "stickers": len(stickers),
+            "categories": len(data["categories"])}
+
+async def restore_backup(guild: discord.Guild, interaction: Optional[discord.Interaction] = None,
+                         reason: str = "manual") -> dict:
+    """FIXED: Force-restore design sa existing channels + recreate missing + restore roles."""
+    st = get_state(guild)
+    cfg = st.cfg
+    path = f"{BACKUP_DIR}/backup_{guild.id}.json"
+    if not os.path.exists(path):
+        if interaction:
+            await interaction.followup.send("❌ Walang backup file.")
+        return {"error": "no backup"}
+
+    data = json.load(open(path))
+    restored = {"channels_created": 0, "channels_restored": 0,
+                "roles_created": 0, "roles_restored": 0,
+                "emojis_created": 0, "categories_created": 0,
+                "skipped": 0, "failed": 0}
+
+    # ---- 1. Restore categories first ----
+    existing_cats = {c.name.lower(): c for c in guild.categories}
+    for cat_data in data.get("categories", []):
+        name = cat_data["name"]
+        if name.lower() in existing_cats:
+            # Restore category overwrites
+            try:
+                ow = {}
+                for k, v in cat_data.get("overwrites", {}).items():
+                    try:
+                        target_id = int(k)
+                        target = (guild.get_channel(target_id)
+                                  or guild.get_member(target_id)
+                                  or guild.get_role(target_id))
+                        if target:
+                            ow[target] = discord.PermissionOverwrite(
+                                deny=discord.Permissions(v[1]),
+                                allow=discord.Permissions(v[2]))
+                    except Exception:
+                        pass
+                if ow:
+                    await existing_cats[name.lower()].edit(overwrites=ow,
+                                                           reason="ZESTO restore")
+                    restored["categories_created"] += 1
+            except discord.HTTPException:
+                restored["failed"] += 1
+            continue
+        try:
+            new_cat = await guild.create_category(name, reason="ZESTO restore")
+            restored["categories_created"] += 1
+            existing_cats[name.lower()] = new_cat
+        except discord.HTTPException:
+            restored["failed"] += 1
+
+    # ---- 2. Restore roles (force restore permissions/color/hoist) ----
+    existing_roles = {r.name.lower(): r for r in guild.roles}
+    for r_data in data.get("roles", []):
+        name = r_data["name"]
+        if name.lower() in existing_roles:
+            # Force restore permissions/color/hoist
+            r = existing_roles[name.lower()]
+            try:
+                color = discord.Colour.default()
+                if r_data.get("color") and r_data["color"] != "#000000":
+                    try:
+                        color = discord.Colour(int(r_data["color"], 16))
+                    except Exception:
+                        pass
+                await r.edit(
+                    colour=color,
+                    hoist=r_data["hoist"],
+                    permissions=discord.Permissions(r_data["permissions"]),
+                    mentionable=r_data["mentionable"],
+                    reason="ZESTO restore")
+                restored["roles_restored"] += 1
+            except discord.HTTPException:
+                restored["failed"] += 1
+            continue
+        try:
+            color = discord.Colour.default()
+            if r_data.get("color") and r_data["color"] != "#000000":
+                try:
+                    color = discord.Colour(int(r_data["color"], 16))
+                except Exception:
+                    pass
+            new_r = await guild.create_role(
+                name=name, colour=color, hoist=r_data["hoist"],
+                permissions=discord.Permissions(r_data["permissions"]),
+                mentionable=r_data["mentionable"], reason="ZESTO restore")
+            restored["roles_created"] += 1
+            existing_roles[name.lower()] = new_r
+        except discord.HTTPException:
+            restored["failed"] += 1
+
+    # ---- 3. Restore channels (force restore design sa existing + recreate missing) ----
+    existing_channels = {}
+    for c in guild.channels:
+        if isinstance(c, (discord.TextChannel, discord.VoiceChannel)):
+            existing_channels[c.name.lower()] = c
+
+    for c_data in data.get("channels", []):
+        name = c_data["name"]
+        cat = None
+        if c_data.get("category"):
+            cat = guild.get_channel(c_data["category"])
+            if cat is None:
+                cat = discord.utils.get(guild.categories, name="ZESTO VAULT")
+        is_voice = c_data.get("type") and "voice" in c_data["type"].lower()
+
+        # Build overwrites
+        ow = {}
+        for k, v in c_data.get("overwrites", {}).items():
+            try:
+                target_id = int(k)
+                target = (guild.get_channel(target_id)
+                          or guild.get_member(target_id)
+                          or guild.get_role(target_id))
+                if target:
+                    ow[target] = discord.PermissionOverwrite(
+                        deny=discord.Permissions(v[1]),
+                        allow=discord.Permissions(v[2]))
+            except Exception:
+                pass
+
+        if name.lower() in existing_channels:
+            # FORCE RESTORE design sa existing channel
+            ch = existing_channels[name.lower()]
+            try:
+                kwargs = {
+                    "name": name,
+                    "position": c_data.get("position", 0),
+                    "overwrites": ow if ow else None,
+                    "reason": "ZESTO restore",
+                }
+                if not is_voice:
+                    kwargs["topic"] = c_data.get("topic")
+                    kwargs["nsfw"] = c_data.get("nsfw", False)
+                    kwargs["slowmode_delay"] = c_data.get("slowmode", 0)
+                else:
+                    if c_data.get("bitrate"):
+                        kwargs["bitrate"] = c_data["bitrate"]
+                    if c_data.get("user_limit") is not None:
+                        kwargs["user_limit"] = c_data["user_limit"]
+                # Remove None overwrites
+                if kwargs.get("overwrites") is None:
+                    kwargs.pop("overwrites", None)
+                await ch.edit(**kwargs)
+                restored["channels_restored"] += 1
+            except discord.HTTPException as e:
+                log.warning("channel restore failed for %s: %s", name, e)
+                restored["failed"] += 1
+            continue
+
+        # Create missing channel
+        try:
+            if is_voice:
+                new_ch = await guild.create_voice_channel(
+                    name, category=cat, bitrate=c_data.get("bitrate") or 64000,
+                    user_limit=c_data.get("user_limit") or 0,
+                    overwrites=ow if ow else None,
+                    reason="ZESTO restore")
+            else:
+                new_ch = await guild.create_text_channel(
+                    name, category=cat, topic=c_data.get("topic"),
+                    nsfw=c_data.get("nsfw", False),
+                    slowmode_delay=c_data.get("slowmode", 0),
+                    overwrites=ow if ow else None,
+                    reason="ZESTO restore")
+            restored["channels_created"] += 1
+            existing_channels[name.lower()] = new_ch
+        except discord.HTTPException as e:
+            log.warning("channel create failed for %s: %s", name, e)
+            restored["failed"] += 1
+
+    # ---- 4. Restore emojis ----
+    existing_emojis = {e.name.lower() for e in guild.emojis}
+    for e_data in data.get("emojis", []):
+        if e_data["name"].lower() in existing_emojis:
+            restored["skipped"] += 1
+            continue
+        try:
+            img = await asyncio.to_thread(
+                lambda u=e_data["url"]: urllib.request.urlopen(u, timeout=10).read())
+            await guild.create_custom_emoji(name=e_data["name"], image=img,
+                                            reason="ZESTO restore")
+            restored["emojis_created"] += 1
+        except Exception as e:
+            log.warning("emoji restore failed: %s", e)
+            restored["failed"] += 1
+
+    # ---- 5. Restore design baseline ----
+    await snapshot_designs(guild, silent=True)
+
+    # ---- 6. Log + report ----
+    embed = discord.Embed(
+        title="🏗️ FULL SERVER RESTORE",
+        color=0x2ECC71,
+        description=(
+            f"**Reason:** {reason}\n"
+            f"**Channels created:** {restored['channels_created']}\n"
+            f"**Channels restored (design):** {restored['channels_restored']}\n"
+            f"**Roles created:** {restored['roles_created']}\n"
+            f"**Roles restored (perms):** {restored['roles_restored']}\n"
+            f"**Categories created:** {restored['categories_created']}\n"
+            f"**Emojis created:** {restored['emojis_created']}\n"
+            f"**Skipped:** {restored['skipped']}\n"
+            f"**Failed:** {restored['failed']}"),
+        timestamp=discord.utils.utcnow())
+    await log_event(guild, embed)
+    if interaction:
+        await interaction.followup.send(f"✅ Restored: {restored}")
+    return restored
+
+async def auto_backup_on_channel_op(guild: discord.Guild, action: str):
+    """Auto-backup kapag may channel create/delete/modify (para hindi stale)."""
+    st = get_state(guild)
+    cfg = st.cfg
+    if not cfg.auto_backup_on_channel_op:
+        return
+    if not cfg.auto_snapshot:
+        return
+    # Debounce — max 1 backup per 10 seconds
+    if time.time() - st.last_channel_backup < 10:
+        return
+    st.last_channel_backup = time.time()
+    try:
+        async with st.backup_lock:
+            data = await make_backup(guild)
+            await log_event(guild, purple_embed(
+                "💾 AUTO-BACKUP",
+                f"Backup pagkatapos ng channel {action}: "
+                f"{data['channels']} channels, {data['roles']} roles, "
+                f"{data['emojis']} emojis."))
+    except Exception as e:
+        log.warning("auto backup failed: %s", e)
 
 # ------------------------------------ compromised account protection ---
 
@@ -791,52 +1237,7 @@ async def trigger_recovery(guild: discord.Guild, reason: str,
         f"**Backup restore:** Auto-triggered\n"
         f"**Unlock:** `/recovery_off <PIN>`"))
 
-    try:
-        path = f"backup_{guild.id}.json"
-        if os.path.exists(path):
-            data = json.load(open(path))
-            restored = {"channels": 0, "roles": 0, "emojis": 0}
-            existing_roles = {r.name.lower() for r in guild.roles}
-            for r in data.get("roles", []):
-                if r["name"].lower() in existing_roles:
-                    continue
-                try:
-                    color = discord.Colour.default()
-                    if r.get("color") and r["color"] != "#000000":
-                        try:
-                            color = discord.Colour(int(r["color"], 16))
-                        except Exception:
-                            pass
-                    await guild.create_role(
-                        name=r["name"], colour=color, hoist=r["hoist"],
-                        permissions=discord.Permissions(r["permissions"]),
-                        mentionable=r["mentionable"], reason="ZESTO recovery")
-                    restored["roles"] += 1
-                except discord.HTTPException:
-                    pass
-            existing_channels = {c.name.lower() for c in guild.channels}
-            for c in data.get("channels", []):
-                if c["name"].lower() in existing_channels:
-                    continue
-                try:
-                    cat = guild.get_channel(c["category"]) if c.get("category") else None
-                    if c.get("type") and "voice" in c["type"].lower():
-                        await guild.create_voice_channel(c["name"], category=cat,
-                                                         reason="ZESTO recovery")
-                    else:
-                        await guild.create_text_channel(
-                            c["name"], category=cat, topic=c.get("topic"),
-                            nsfw=c.get("nsfw", False),
-                            slowmode_delay=c.get("slowmode", 0),
-                            reason="ZESTO recovery")
-                    restored["channels"] += 1
-                except discord.HTTPException:
-                    pass
-            await log_event(guild, green_embed(
-                "🏥 RECOVERY RESTORE",
-                f"Restored: {restored['channels']} channels, {restored['roles']} roles."))
-    except Exception as e:
-        log.warning("recovery restore failed: %s", e)
+    await restore_backup(guild, None, reason="recovery")
 
     await log_event(guild, red_embed(
         "🏥 RECOVERY MODE",
@@ -1044,13 +1445,12 @@ async def handle_action(guild: discord.Guild, actor: Optional[discord.abc.User],
 
 @bot.event
 async def on_ready():
-    log.info("ZESTO v10.0 online as %s", bot.user)
+    log.info("ZESTO v12.0 online as %s", bot.user)
     for g in bot.guilds:
         try:
             await ensure_guardian(g)
             await ensure_vault(g)
             load_designs(g)
-            # If no designs yet, snapshot current
             st = get_state(g)
             if not st.channel_designs:
                 await snapshot_designs(g, silent=True)
@@ -1079,8 +1479,9 @@ async def on_guild_join(guild):
     await ensure_guardian(guild)
     await ensure_vault(guild)
     await snapshot_designs(guild, silent=True)
+    await make_backup(guild)
     await log_event(guild, blue_embed(
-        "👋 ZESTO JOINED", f"ZESTO v10.0 ay naka-setup na sa **{guild.name}**."))
+        "👋 ZESTO JOINED", f"ZESTO v12.0 ay naka-setup na sa **{guild.name}**."))
 
 @bot.event
 async def on_guild_remove(guild):
@@ -1114,7 +1515,26 @@ async def on_member_join(member: discord.Member):
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author.bot or not message.guild:
+    if message.author.bot:
+        return
+
+    if isinstance(message.channel, discord.DMChannel):
+        for g in bot.guilds:
+            member = g.get_member(message.author.id)
+            if not member:
+                continue
+            st = get_state(g)
+            if member.id in st.pending_whitelist_pin:
+                pending = st.pending_whitelist_pin[member.id]
+                await handle_whitelist_pin(g, member, pending["target_id"],
+                                           message.content.strip())
+                return
+            if member.id in st.pending_pin:
+                await handle_pin_submission(g, member, message.content.strip())
+                return
+        return
+
+    if not message.guild:
         return
     st = get_state(message.guild)
     cfg = st.cfg
@@ -1125,12 +1545,6 @@ async def on_message(message: discord.Message):
             await message.delete()
         except discord.HTTPException:
             pass
-        return
-
-    # PIN submission via DM
-    if isinstance(message.channel, discord.DMChannel):
-        if member.id in st.pending_pin:
-            await handle_pin_submission(message.guild if message.guild else message.author.guild if hasattr(message.author, "guild") else None, member, message.content.strip())
         return
 
     if not is_staff(member, cfg):
@@ -1156,7 +1570,7 @@ async def on_message(message: discord.Message):
                 await log_event(message.guild, red_embed(
                     "💬 SPAM QUARANTINED",
                     f"{member.mention} — {st.suspects[member.id]['actions']} mabilisang "
-                    f"messages sa loob ng {cfg.msg_cooldown:.0f}s cooldown. Tinanggal lahat ng role."))
+                    f"messages sa loob ng {cfg.msg_cooldown:.0f}s cooldown."))
 
 @bot.event
 async def on_message_edit(before, after):
@@ -1174,6 +1588,7 @@ async def on_message_edit(before, after):
         await handle_action(before.guild, before.author, "edit",
                            st.cfg.max_edits, "message edit spam")
 
+# ---- CHANNEL DELETE (FIXED: full logging + auto backup) ----
 @bot.event
 async def on_guild_channel_delete(channel):
     st = get_state(channel.guild)
@@ -1183,24 +1598,63 @@ async def on_guild_channel_delete(channel):
         if e.action == discord.AuditLogAction.channel_delete and e.target and e.target.id == channel.id:
             actor = e.user
             break
+
+    # Full log — kahit sino ang nag-delete
+    actor_str = actor.mention if actor else "unknown"
+    await log_event(channel.guild, orange_embed(
+        "🗑️ CHANNEL DELETED",
+        f"**Channel:** #{channel.name}\n"
+        f"**Type:** {channel.type}\n"
+        f"**Actor:** {actor_str}\n"
+        f"**Time:** {time.strftime('%Y-%m-%d %H:%M:%S')}"))
+
+    # v11.0 — whitelist gate
+    if actor and cfg.whitelist_only_channels:
+        member = channel.guild.get_member(actor.id)
+        if member and not member.bot:
+            if not can_do_channel_op(member, cfg):
+                await punish_unauthorized_channel_op(
+                    channel.guild, member, "delete", channel.name)
+                baseline = st.channel_designs.get(str(channel.id))
+                if baseline:
+                    try:
+                        cat = channel.guild.get_channel(baseline["category"]) if baseline.get("category") else None
+                        if baseline.get("type") and "voice" in baseline["type"].lower():
+                            await channel.guild.create_voice_channel(
+                                baseline["name"], category=cat,
+                                reason="ZESTO channel restore")
+                        else:
+                            await channel.guild.create_text_channel(
+                                baseline["name"], category=cat,
+                                topic=baseline.get("topic"),
+                                nsfw=baseline.get("nsfw", False),
+                                slowmode_delay=baseline.get("slowmode", 0),
+                                reason="ZESTO channel restore")
+                        await log_event(channel.guild, green_embed(
+                            "♻️ CHANNEL RESTORED",
+                            f"Na-restore ang #{baseline['name']} mula sa baseline."))
+                    except discord.HTTPException:
+                        pass
+                await auto_backup_on_channel_op(channel.guild, "delete")
+                return
+
     if actor:
         member = channel.guild.get_member(actor.id)
         if await is_action_blocked(channel.guild, actor, "channel_delete"):
             return
-        # v10.0: design kick on channel delete
         if cfg.design_protection and cfg.design_kick_on_delete and member and not is_staff(member, cfg):
             await kick_on_design_change(channel.guild, member, channel, ["deleted"], "channel delete")
+            await auto_backup_on_channel_op(channel.guild, "delete")
             return
-        # Also kick admins if not whitelisted and PIN required
-        if cfg.design_protection and cfg.design_pin_required and member and is_staff(member, cfg) and member.id not in cfg.whitelist and not is_owner(member):
-            await kick_on_design_change(channel.guild, member, channel, ["deleted"], "channel delete (admin)")
-            return
+
     snap = channel_snapshot(channel)
     await handle_action(channel.guild, actor, "channel",
                        cfg.max_channel_actions,
                        f"deleted channel #{channel.name}",
                        JournalEntry("channel", "delete", channel.id, snap))
+    await auto_backup_on_channel_op(channel.guild, "delete")
 
+# ---- CHANNEL CREATE (FIXED: full logging + auto backup) ----
 @bot.event
 async def on_guild_channel_create(channel):
     st = get_state(channel.guild)
@@ -1210,18 +1664,51 @@ async def on_guild_channel_create(channel):
         if e.action == discord.AuditLogAction.channel_create and e.target and e.target.id == channel.id:
             actor = e.user
             break
+
+    # Full log — kahit sino ang nag-create
+    actor_str = actor.mention if actor else "unknown"
+    await log_event(channel.guild, green_embed(
+        "📺 CHANNEL CREATED",
+        f"**Channel:** {channel.mention} (`#{channel.name}`)\n"
+        f"**Type:** {channel.type}\n"
+        f"**Category:** {channel.category.name if channel.category else 'None'}\n"
+        f"**Actor:** {actor_str}\n"
+        f"**Time:** {time.strftime('%Y-%m-%d %H:%M:%S')}"))
+
+    # v11.0 — whitelist gate
+    if actor and cfg.whitelist_only_channels:
+        member = channel.guild.get_member(actor.id)
+        if member and not member.bot:
+            if not can_do_channel_op(member, cfg):
+                await punish_unauthorized_channel_op(
+                    channel.guild, member, "create", channel.name)
+                try:
+                    await channel.delete(reason="ZESTO: unauthorized channel create")
+                except discord.HTTPException:
+                    pass
+                await auto_backup_on_channel_op(channel.guild, "create")
+                return
+
     if actor:
         member = channel.guild.get_member(actor.id)
         if await is_action_blocked(channel.guild, actor, "channel_create"):
             return
         if cfg.design_protection and cfg.design_kick_on_create and member and not is_staff(member, cfg):
             await kick_on_design_change(channel.guild, member, channel, ["created"], "channel create")
+            await auto_backup_on_channel_op(channel.guild, "create")
             return
+
+    # Update design baseline para sa bagong channel
+    st.channel_designs[str(channel.id)] = channel_design(channel)
+    save_designs(channel.guild)
+
     await handle_action(channel.guild, actor, "channel", cfg.max_channel_actions,
                        f"created channel #{channel.name}",
                        JournalEntry("channel", "create", channel.id,
                                     channel_snapshot(channel)))
+    await auto_backup_on_channel_op(channel.guild, "create")
 
+# ---- CHANNEL UPDATE (FIXED: full logging + auto backup) ----
 @bot.event
 async def on_guild_channel_update(before, after):
     st = get_state(before.guild)
@@ -1232,29 +1719,24 @@ async def on_guild_channel_update(before, after):
             actor = e.user
             break
 
-    # v10.0: design diff detection
     baseline = st.channel_designs.get(str(after.id))
     if baseline:
         new_design = channel_design(after)
         changes = design_diff(baseline, new_design)
         if changes:
-            # log design change
             await log_event(before.guild, orange_embed(
-                "🎨 DESIGN CHANGE DETECTED",
+                "✏️ CHANNEL MODIFIED",
                 f"**Channel:** #{after.name}\n"
                 f"**Changes:** `{', '.join(changes)}`\n"
                 f"**Actor:** {actor.mention if actor else 'unknown'}"))
             if actor:
                 member = before.guild.get_member(actor.id)
                 if member and not member.bot:
-                    # Check PIN
                     if cfg.design_pin_required and (cfg.panic_pin_hash or PANIC_PIN_HASH):
                         if member.id not in cfg.whitelist:
-                            # Request PIN
                             allowed = await request_pin_for_design(
                                 before.guild, member, after, changes)
                             if not allowed:
-                                # Restore design immediately, wait for PIN
                                 if cfg.design_auto_restore:
                                     await restore_channel_design(
                                         before.guild, after.id, baseline)
@@ -1263,7 +1745,6 @@ async def on_guild_channel_update(before, after):
                                         f"Na-restore ang design ng #{after.name} — "
                                         f"nag-aantay ng PIN."))
                                 return
-                    # If PIN not required or whitelisted, auto-kick non-staff
                     if cfg.design_kick_on_change and not is_staff(member, cfg):
                         await kick_on_design_change(
                             before.guild, member, after, changes, "design change")
@@ -1271,9 +1752,7 @@ async def on_guild_channel_update(before, after):
                             await restore_channel_design(
                                 before.guild, after.id, baseline)
                         return
-                    # For staff: check if PIN bypassed
                     if is_staff(member, cfg) and cfg.design_pin_required and member.id not in cfg.whitelist:
-                        # Admin design change without PIN — kick if configured
                         if cfg.design_kick_on_change:
                             await kick_on_design_change(
                                 before.guild, member, after, changes,
@@ -1286,6 +1765,7 @@ async def on_guild_channel_update(before, after):
     if before.permission_overwrites != after.permission_overwrites:
         await handle_action(before.guild, actor, "channel", cfg.max_channel_actions,
                            f"changed permissions of #{after.name}")
+    await auto_backup_on_channel_op(before.guild, "modify")
 
 @bot.event
 async def on_guild_role_delete(role):
@@ -1554,12 +2034,39 @@ async def setup_cmd(interaction: discord.Interaction, channel: Optional[discord.
         await ensure_guardian(guild)
         await ensure_vault(guild)
         await snapshot_designs(guild, silent=True)
+        await make_backup(guild)
         save_state(guild)
         await interaction.followup.send(
-            f"✅ Setup — logs sa {ch.mention}, GUARDIAN role + vault + design baseline gumagana na.")
+            f"✅ Setup — logs sa {ch.mention}, GUARDIAN role + vault + design baseline + backup gumagana na.")
     except Exception as e:
         log.exception("setup failed")
         await interaction.followup.send(f"❌ Setup error: `{e}`")
+
+@bot.tree.command(name="backup", description="Backup server (full — channels, roles, emojis, stickers)")
+async def backup_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    try:
+        guild = interaction.guild
+        data = await make_backup(guild)
+        await interaction.followup.send(
+            f"💾 Backup saved: {data['channels']} channels, {data['roles']} roles, "
+            f"{data['emojis']} emojis, {data['stickers']} stickers, "
+            f"{data['categories']} categories.\n"
+            f"📁 File: `{BACKUP_DIR}/backup_{guild.id}.json`\n"
+            f"📤 Uploaded sa vault: {'✅' if get_state(guild).cfg.backup_to_vault else '❌'}")
+    except Exception as e:
+        log.exception("backup failed")
+        await interaction.followup.send(f"❌ Error: `{e}`")
+
+@bot.tree.command(name="restore", description="Restore server mula sa backup (force restore lahat)")
+async def restore_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    try:
+        guild = interaction.guild
+        await restore_backup(guild, interaction, reason="manual restore")
+    except Exception as e:
+        log.exception("restore failed")
+        await interaction.followup.send(f"❌ Error: `{e}`")
 
 @bot.tree.command(name="status", description="ZESTO status ng server")
 async def status_cmd(interaction: discord.Interaction):
@@ -1568,7 +2075,7 @@ async def status_cmd(interaction: discord.Interaction):
         guild = interaction.guild
         st = get_state(guild)
         cfg = st.cfg
-        embed = discord.Embed(title="🛡️ ZESTO v10.0 Status", color=0x3498DB)
+        embed = discord.Embed(title="🛡️ ZESTO v12.0 Status", color=0x3498DB)
         embed.add_field(name="Raid mode", value="ON 🔒" if cfg.raid_mode else "off", inline=True)
         embed.add_field(name="Freeze", value="ON ❄️" if cfg.freeze else "off", inline=True)
         embed.add_field(name="Panic", value="ON 🚨" if cfg.panic else "off", inline=True)
@@ -1577,7 +2084,10 @@ async def status_cmd(interaction: discord.Interaction):
         embed.add_field(name="Design lock", value="ON 🎨" if cfg.design_lock else "off", inline=True)
         embed.add_field(name="Design protection", value="ON" if cfg.design_protection else "off", inline=True)
         embed.add_field(name="PIN required", value="ON 🔑" if cfg.design_pin_required else "off", inline=True)
-        embed.add_field(name="Invite guard", value="ON ✉️" if cfg.invite_guard else "off", inline=True)
+        embed.add_field(name="Whitelist-only channels", value="ON 🚪" if cfg.whitelist_only_channels else "off", inline=True)
+        embed.add_field(name="Admin bypass channels", value="ON 👑" if cfg.admin_bypass_channel_ops else "off", inline=True)
+        embed.add_field(name="Auto-backup on channel op", value="ON 💾" if cfg.auto_backup_on_channel_op else "off", inline=True)
+        embed.add_field(name="Backup to vault", value="ON 📤" if cfg.backup_to_vault else "off", inline=True)
         embed.add_field(name="Auto-punish", value="ON" if cfg.auto_punish else "off", inline=True)
         embed.add_field(name="Log channel", value=f"<#{cfg.log_channel_id}>" if cfg.log_channel_id else "—", inline=True)
         embed.add_field(name="Guardian role", value=f"<@&{cfg.guardian_role_id}>" if cfg.guardian_role_id else "—", inline=True)
@@ -1796,12 +2306,118 @@ async def rolelock_cmd(interaction: discord.Interaction):
         log.exception("rolelock failed")
         await interaction.followup.send(f"❌ Error: `{e}`")
 
-# ... (keep all other commands from v9.0: raid, lockdown, freeze, panic, emergency,
-# autopunish, autosnapshot, backup, restore, undoall, undo, suspects, evidence,
-# watch, quarantine, unquarantine, whitelist, blacklist, trust, purge, clone,
-# vault, vaultsetup, guardian, rejoin, logs, nukeattempts, unknownlogs, roleabuse,
-# joinkick, inviteguard, botcheck, security, audit, logtypes, logchannel, stats,
-# ping, check, help — same as v9.0)
+@bot.tree.command(name="channelgate", description="Toggle whitelist-only channel operations")
+async def channelgate_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    guild = interaction.guild
+    cfg = get_state(guild).cfg
+    cfg.whitelist_only_channels = not cfg.whitelist_only_channels
+    save_state(guild)
+    await interaction.followup.send(
+        f"🚪 Whitelist-only channel ops: "
+        f"{'ON — whitelisted lang ang pwedeng mag-create/delete' if cfg.whitelist_only_channels else 'off'}.")
+
+@bot.tree.command(name="adminbypass", description="Toggle admin bypass sa channel ops")
+async def adminbypass_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    guild = interaction.guild
+    cfg = get_state(guild).cfg
+    cfg.admin_bypass_channel_ops = not cfg.admin_bypass_channel_ops
+    save_state(guild)
+    await interaction.followup.send(
+        f"👑 Admin bypass sa channel ops: "
+        f"{'ON' if cfg.admin_bypass_channel_ops else 'off (whitelist lang talaga)'}.")
+
+@bot.tree.command(name="autobackup", description="Toggle auto-backup on channel operations")
+async def autobackup_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    guild = interaction.guild
+    cfg = get_state(guild).cfg
+    cfg.auto_backup_on_channel_op = not cfg.auto_backup_on_channel_op
+    save_state(guild)
+    await interaction.followup.send(
+        f"💾 Auto-backup on channel op: "
+        f"{'ON — backup pagkatapos ng bawat channel create/delete/modify' if cfg.auto_backup_on_channel_op else 'off'}.")
+
+@bot.tree.command(name="vaultupload", description="Toggle backup upload sa vault channel")
+async def vaultupload_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    guild = interaction.guild
+    cfg = get_state(guild).cfg
+    cfg.backup_to_vault = not cfg.backup_to_vault
+    save_state(guild)
+    await interaction.followup.send(
+        f"📤 Backup upload sa vault: {'ON' if cfg.backup_to_vault else 'off'}.")
+
+@bot.tree.command(name="whitelist", description="Add/remove user sa whitelist (PIN required)")
+@app_commands.describe(user="User to whitelist/unwhitelist", pin="PANIC PIN (required to add)")
+async def whitelist_cmd(interaction: discord.Interaction, user: discord.Member,
+                        pin: Optional[str] = None):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        guild = interaction.guild
+        cfg = get_state(guild).cfg
+        if user.id in cfg.whitelist:
+            cfg.whitelist.remove(user.id)
+            save_state(guild)
+            await log_event(guild, orange_embed(
+                "➖ WHITELIST REMOVED",
+                f"<@{user.id}> tinanggal sa whitelist ni {interaction.user.mention}."))
+            return await interaction.followup.send(
+                f"Removed {user.mention} sa whitelist.", ephemeral=True)
+        if cfg.whitelist_pin_required and (cfg.panic_pin_hash or PANIC_PIN_HASH):
+            if not pin:
+                st = get_state(guild)
+                st.pending_whitelist_pin[interaction.user.id] = {
+                    "target_id": user.id,
+                    "ts": time.time(),
+                    "attempts": st.whitelist_pin_attempts.get(interaction.user.id, 0),
+                }
+                try:
+                    await interaction.user.send(
+                        f"🔑 **ZESTO Whitelist PIN Required**\n"
+                        f"Gusto mong i-whitelist si **{user}** (`{user.id}`).\n"
+                        f"I-reply ang PIN: `/pin <PIN>`\n"
+                        f"⚠️ Kung mali ang PIN o walang reply → hindi ma-a-add.")
+                except discord.HTTPException:
+                    pass
+                return await interaction.followup.send(
+                    "🔑 PIN required — i-check ang DM mo at i-reply ang `/pin <PIN>`.",
+                    ephemeral=True)
+            ok = await handle_whitelist_pin(guild, interaction.user, user.id, pin)
+            if ok:
+                return await interaction.followup.send(
+                    f"✅ Added {user.mention} sa whitelist (PIN verified).",
+                    ephemeral=True)
+            else:
+                return await interaction.followup.send(
+                    "❌ Mali ang PIN.", ephemeral=True)
+        cfg.whitelist.append(user.id)
+        save_state(guild)
+        await log_event(guild, orange_embed(
+            "⚠️ WHITELIST ADDED (no PIN)",
+            f"<@{user.id}> na-add sa whitelist ni {interaction.user.mention} "
+            f"pero walang PIN configured!"))
+        await interaction.followup.send(
+            f"⚠️ Added {user.mention} sa whitelist (WALANG PIN — i-set ang `/setpin`!).",
+            ephemeral=True)
+    except Exception as e:
+        log.exception("whitelist failed")
+        await interaction.followup.send(f"❌ Error: `{e}`", ephemeral=True)
+
+@bot.tree.command(name="whitelistlist", description="Listahan ng whitelisted users")
+async def whitelistlist_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    guild = interaction.guild
+    cfg = get_state(guild).cfg
+    if not cfg.whitelist:
+        return await interaction.followup.send("Walang whitelisted users.")
+    lines = []
+    for uid in cfg.whitelist:
+        m = guild.get_member(uid)
+        lines.append(f"{m.mention if m else f'<@{uid}>'} — `{uid}`")
+    await interaction.followup.send(
+        f"**✅ Whitelisted ({len(cfg.whitelist)}):**\n" + "\n".join(lines[:30]))
 
 @bot.tree.command(name="raid", description="Toggle raid mode")
 async def raid_cmd(interaction: discord.Interaction):
@@ -1901,20 +2517,6 @@ async def autosnapshot_cmd(interaction: discord.Interaction):
     save_state(guild)
     await interaction.followup.send(f"Auto-snapshot: {'ON' if cfg.auto_snapshot else 'off'}.")
 
-@bot.tree.command(name="backup", description="Backup server")
-async def backup_cmd(interaction: discord.Interaction):
-    await interaction.response.defer()
-    guild = interaction.guild
-    data = await make_backup(guild)
-    await interaction.followup.send(
-        f"💾 Backup saved: {data['channels']} channels, {data['roles']} roles, {data['emojis']} emojis.")
-
-@bot.tree.command(name="restore", description="Restore server mula sa backup")
-async def restore_cmd(interaction: discord.Interaction):
-    await interaction.response.defer()
-    guild = interaction.guild
-    await restore_backup(guild, interaction)
-
 @bot.tree.command(name="undoall", description="Undo lahat ng suspects")
 async def undoall_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
@@ -1983,20 +2585,6 @@ async def unquarantine_cmd(interaction: discord.Interaction, user: discord.Membe
     st = get_state(interaction.guild)
     st.suspects.pop(user.id, None)
     await interaction.followup.send(f"Removed {user.mention} sa suspects list.")
-
-@bot.tree.command(name="whitelist", description="Add/remove user sa whitelist")
-@app_commands.describe(user="User to whitelist/unwhitelist")
-async def whitelist_cmd(interaction: discord.Interaction, user: discord.Member):
-    await interaction.response.defer()
-    guild = interaction.guild
-    cfg = get_state(guild).cfg
-    if user.id in cfg.whitelist:
-        cfg.whitelist.remove(user.id)
-        await interaction.followup.send(f"Removed {user.mention} sa whitelist.")
-    else:
-        cfg.whitelist.append(user.id)
-        await interaction.followup.send(f"Added {user.mention} sa whitelist.")
-    save_state(guild)
 
 @bot.tree.command(name="blacklist", description="Add/remove blacklist")
 @app_commands.describe(user="User to blacklist/unblacklist")
@@ -2129,6 +2717,21 @@ async def joinkick_cmd(interaction: discord.Interaction):
     lines = [f"`{time.strftime('%m-%d %H:%M:%S', time.localtime(r['t']))}` — {r['title']}: {(r['desc'] or '')[:120]}" for r in recs[-15:]]
     await interaction.followup.send("**👥 Join/kick logs:**\n" + "\n".join(lines))
 
+@bot.tree.command(name="channelops", description="Channel operation logs")
+async def channelops_cmd(interaction: discord.Interaction):
+    await interaction.response.defer()
+    guild = interaction.guild
+    recs = (LOGS.read(guild, "channelop", 20)
+            + LOGS.read(guild, "unauthorizedchannel", 20)
+            + LOGS.read(guild, "channelcreate", 20)
+            + LOGS.read(guild, "channeldelete", 20)
+            + LOGS.read(guild, "channelmodify", 20))
+    if not recs:
+        return await interaction.followup.send("Walang channel op logs.")
+    recs = sorted(recs, key=lambda r: r.get("t", 0))[-15:]
+    lines = [f"`{time.strftime('%m-%d %H:%M:%S', time.localtime(r['t']))}` — {r['title']}: {(r['desc'] or '')[:120]}" for r in recs]
+    await interaction.followup.send("**🚪 Channel op logs:**\n" + "\n".join(lines))
+
 @bot.tree.command(name="inviteguard", description="Toggle invite guard")
 async def inviteguard_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
@@ -2161,6 +2764,10 @@ async def security_cmd(interaction: discord.Interaction):
     embed.add_field(name="Design lock", value="ON" if cfg.design_lock else "off", inline=True)
     embed.add_field(name="Design protection", value="ON" if cfg.design_protection else "off", inline=True)
     embed.add_field(name="PIN required", value="ON" if cfg.design_pin_required else "off", inline=True)
+    embed.add_field(name="Whitelist-only channels", value="ON" if cfg.whitelist_only_channels else "off", inline=True)
+    embed.add_field(name="Admin bypass channels", value="ON" if cfg.admin_bypass_channel_ops else "off", inline=True)
+    embed.add_field(name="Auto-backup channel op", value="ON" if cfg.auto_backup_on_channel_op else "off", inline=True)
+    embed.add_field(name="Backup to vault", value="ON" if cfg.backup_to_vault else "off", inline=True)
     embed.add_field(name="Invite guard", value="ON" if cfg.invite_guard else "off", inline=True)
     embed.add_field(name="Suspects", value=str(len(st.suspects)), inline=True)
     embed.add_field(name="Locked admins", value=str(len(cfg.locked_admins)), inline=True)
@@ -2223,6 +2830,7 @@ async def check_cmd(interaction: discord.Interaction, user: discord.Member):
     embed = discord.Embed(title=f"🔍 Check: {user}", color=0x3498DB)
     embed.add_field(name="ID", value=str(user.id), inline=True)
     embed.add_field(name="Staff?", value="Yes" if is_staff(user, cfg) else "No", inline=True)
+    embed.add_field(name="Whitelisted?", value="Yes" if is_whitelisted(user, cfg) else "No", inline=True)
     embed.add_field(name="Locked admin?", value="Yes" if is_locked_admin(user, cfg) else "No", inline=True)
     embed.add_field(name="Blacklisted?", value="Yes" if user.id in cfg.blacklist else "No", inline=True)
     embed.add_field(name="Watched?", value="Yes" if user.id in cfg.watchlist else "No", inline=True)
@@ -2233,107 +2841,20 @@ async def check_cmd(interaction: discord.Interaction, user: discord.Member):
 async def help_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
     await interaction.followup.send(
-        "**ZESTO v10.0 Commands**\n"
+        "**ZESTO v12.0 Commands**\n"
         "`/setup` `/status` `/raid` `/lockdown` `/freeze` `/panic` `/panic_off` `/emergency`\n"
         "`/safemode` `/lockadmin` `/unlockadmin` `/recovery` `/recovery_off` `/rolelock`\n"
         "`/setpin` `/pin` `/designsnapshot` `/designlock` `/designdiff` `/designrestore`\n"
-        "`/autopunish` `/autosnapshot` `/backup` `/restore` `/undoall` `/undo`\n"
+        "`/channelgate` `/adminbypass` `/whitelist` `/whitelistlist`\n"
+        "`/autobackup` `/vaultupload` `/backup` `/restore`\n"
+        "`/autopunish` `/autosnapshot` `/undoall` `/undo`\n"
         "`/suspects` `/evidence` `/watch` `/quarantine` `/unquarantine`\n"
-        "`/whitelist` `/blacklist` `/trust` `/purge` `/clone`\n"
+        "`/blacklist` `/trust` `/purge` `/clone`\n"
         "`/vault` `/vaultsetup` `/guardian` `/rejoin`\n"
-        "`/logs` `/nukeattempts` `/unknownlogs` `/roleabuse` `/joinkick`\n"
+        "`/logs` `/nukeattempts` `/unknownlogs` `/roleabuse` `/joinkick` `/channelops`\n"
         "`/inviteguard` `/botcheck` `/security` `/audit` `/logtypes` `/logchannel`\n"
         "`/stats` `/ping` `/check` `/help`"
     )
-
-# ---------------------------------------------------------- backup/restore ---
-
-async def make_backup(guild: discord.Guild) -> dict:
-    data = {
-        "channels": [
-            {"name": c.name, "type": str(c.type), "position": c.position,
-             "category": c.category.id if c.category else None,
-             "topic": getattr(c, "topic", None),
-             "nsfw": getattr(c, "nsfw", False),
-             "slowmode": getattr(c, "slowmode_delay", 0),
-             "overwrites": {str(k.id): (str(k.type), v.deny.value, v.allow.value)
-                           for k, v in getattr(c, "permission_overwrites", {}).items()}}
-            for c in guild.channels if isinstance(c, (discord.TextChannel, discord.VoiceChannel))],
-        "roles": [
-            {"name": r.name, "color": str(r.color), "hoist": r.hoist,
-             "permissions": r.permissions.value, "position": r.position,
-             "mentionable": r.mentionable}
-            for r in guild.roles if not r.is_default() and r.id != get_state(guild).cfg.guardian_role_id],
-        "emojis": [{"name": e.name, "url": str(e.url)} for e in guild.emojis],
-        "stickers": [{"name": s.name, "url": str(s.url)} for s in guild.stickers],
-    }
-    json.dump(data, open(f"backup_{guild.id}.json", "w"), indent=2)
-    return {"channels": len(data["channels"]), "roles": len(data["roles"]), "emojis": len(data["emojis"])}
-
-async def restore_backup(guild: discord.Guild, interaction: discord.Interaction):
-    path = f"backup_{guild.id}.json"
-    if not os.path.exists(path):
-        return await interaction.followup.send("Walang backup file.")
-    data = json.load(open(path))
-    restored = {"channels": 0, "roles": 0, "emojis": 0, "skipped": 0}
-
-    existing_roles = {r.name.lower() for r in guild.roles}
-    for r in data.get("roles", []):
-        if r["name"].lower() in existing_roles:
-            restored["skipped"] += 1
-            continue
-        try:
-            color = discord.Colour.default()
-            if r.get("color") and r["color"] != "#000000":
-                try:
-                    color = discord.Colour(int(r["color"], 16))
-                except Exception:
-                    pass
-            await guild.create_role(
-                name=r["name"], colour=color, hoist=r["hoist"],
-                permissions=discord.Permissions(r["permissions"]),
-                mentionable=r["mentionable"], reason="ZESTO restore")
-            restored["roles"] += 1
-        except discord.HTTPException:
-            pass
-
-    existing_channels = {c.name.lower() for c in guild.channels}
-    for c in data.get("channels", []):
-        if c["name"].lower() in existing_channels:
-            restored["skipped"] += 1
-            continue
-        try:
-            cat = guild.get_channel(c["category"]) if c.get("category") else None
-            if c.get("type") and "voice" in c["type"].lower():
-                await guild.create_voice_channel(c["name"], category=cat, reason="ZESTO restore")
-            else:
-                await guild.create_text_channel(
-                    c["name"], category=cat, topic=c.get("topic"),
-                    nsfw=c.get("nsfw", False), slowmode_delay=c.get("slowmode", 0),
-                    reason="ZESTO restore")
-            restored["channels"] += 1
-        except discord.HTTPException:
-            pass
-
-    existing_emojis = {e.name.lower() for e in guild.emojis}
-    for e in data.get("emojis", []):
-        if e["name"].lower() in existing_emojis:
-            restored["skipped"] += 1
-            continue
-        try:
-            img = await asyncio.to_thread(lambda u=e["url"]: urllib.request.urlopen(u).read())
-            await guild.create_custom_emoji(name=e["name"], image=img)
-            restored["emojis"] += 1
-        except Exception:
-            pass
-
-    await log_event(guild, discord.Embed(
-        title="🏗️ FULL SERVER RESTORE", color=0x2ECC71,
-        description=(f"Ibalik ang server: {restored['channels']} channels, "
-                     f"{restored['roles']} roles, {restored['emojis']} emojis, "
-                     f"{restored['skipped']} skipped."),
-        timestamp=discord.utils.utcnow()))
-    await interaction.followup.send(f"✅ Restored: {restored}")
 
 # ------------------------------------------------------------ Render web ---
 
@@ -2341,7 +2862,7 @@ web_app = Flask(__name__)
 
 @web_app.route("/")
 def health():
-    return "ZESTO v10.0 online", 200
+    return "ZESTO v12.0 online", 200
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
