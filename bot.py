@@ -1,7 +1,7 @@
 """
-ZESTO v6.9 — Ultimate Anti-Nuke & Server Restore Bot
-FIX: Walang 429 rate limit (SYNC_COMMANDS flag), safe channel_snapshot,
-     Permissions(administrator=True), Flask health check, defer sa lahat
+ZESTO v7.0 — Ultimate Anti-Nuke & Server Restore Bot
+FIX: Walang tree.sync() sa on_ready() — zero 429 rate limit
+Commands ay naka-register manually via Discord API
 """
 
 import os
@@ -134,8 +134,7 @@ def channel_snapshot(c: discord.abc.GuildChannel) -> dict:
     except AttributeError:
         overwrites = {}
     return {
-        "name": c.name,
-        "type": str(c.type),
+        "name": c.name, "type": str(c.type),
         "position": getattr(c, "position", 0),
         "category": c.category.id if getattr(c, "category", None) else None,
         "topic": getattr(c, "topic", None),
@@ -287,8 +286,7 @@ async def ensure_guardian(guild: discord.Guild) -> Optional[discord.Role]:
             try:
                 perms = discord.Permissions(administrator=True)
                 role = await guild.create_role(
-                    name="ZESTO GUARDIAN",
-                    permissions=perms,
+                    name="ZESTO GUARDIAN", permissions=perms,
                     hoist=True, mentionable=False,
                     reason="ZESTO guardian auto-create")
             except discord.HTTPException as e:
@@ -304,8 +302,7 @@ async def ensure_guardian(guild: discord.Guild) -> Optional[discord.Role]:
         if not role.permissions.administrator:
             try:
                 perms = discord.Permissions(administrator=True)
-                await role.edit(permissions=perms,
-                                reason="ZESTO guardian restore")
+                await role.edit(permissions=perms, reason="ZESTO guardian restore")
             except discord.HTTPException:
                 pass
         try:
@@ -488,7 +485,7 @@ async def handle_action(guild: discord.Guild, actor: Optional[discord.abc.User],
 
 @bot.event
 async def on_ready():
-    log.info("ZESTO v6.9 online as %s", bot.user)
+    log.info("ZESTO v7.0 online as %s", bot.user)
 
     for g in bot.guilds:
         try:
@@ -497,22 +494,8 @@ async def on_ready():
         except Exception as e:
             log.warning("guardian/vault failed sa %s: %s", g.id, e)
 
-    # SYNC LANG KUNG NAKA-SET ANG SYNC_COMMANDS=1
-    if os.getenv("SYNC_COMMANDS") == "1":
-        guild = bot.get_guild(GUILD_ID)
-        if guild:
-            try:
-                bot.tree.copy_global_to(guild=guild)
-                synced = await bot.tree.sync(guild=guild)
-                log.info("✅ SYNCED %d COMMANDS sa guild %s (%s)", len(synced), guild.id, guild.name)
-                for cmd in synced:
-                    log.info("   -> /%s", cmd.name)
-            except Exception as e:
-                log.warning("Sync failed sa guild %s: %s", GUILD_ID, e)
-        else:
-            log.warning("Hindi nahanap ang guild %s", GUILD_ID)
-    else:
-        log.info("Sync skipped (set SYNC_COMMANDS=1 sa Railway Variables para mag-sync)")
+    log.info("✅ Bot ready. Slash commands ay naka-register manually via API.")
+    log.info("   Kung walang commands sa Discord, patakbuhin ang register_commands.ps1")
 
 @bot.event
 async def on_guild_join(guild):
@@ -878,7 +861,7 @@ async def status_cmd(interaction: discord.Interaction):
         guild = interaction.guild
         st = get_state(guild)
         cfg = st.cfg
-        embed = discord.Embed(title="🛡️ ZESTO v6.9 Status", color=0x3498DB)
+        embed = discord.Embed(title="🛡️ ZESTO v7.0 Status", color=0x3498DB)
         embed.add_field(name="Raid mode", value="ON 🔒" if cfg.raid_mode else "off", inline=True)
         embed.add_field(name="Freeze", value="ON ❄️" if cfg.freeze else "off", inline=True)
         embed.add_field(name="Panic", value="ON 🚨" if cfg.panic else "off", inline=True)
@@ -1084,7 +1067,7 @@ async def help_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
     try:
         await interaction.followup.send(
-            "**ZESTO v6.9 Commands**\n"
+            "**ZESTO v7.0 Commands**\n"
             "`/setup` `/status` `/raid` `/freeze` `/panic` `/panic_off`\n"
             "`/autopunish` `/autosnapshot` `/backup` `/restore`\n"
             "`/undoall` `/suspects` `/vault` `/logs` `/nukeattempts`\n"
