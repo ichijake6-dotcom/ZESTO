@@ -1,6 +1,12 @@
 """
-ZESTO v6.7 — Ultimate Anti-Nuke & Server Restore Bot (discord.py 2.4+)
-FIX: discord.Permissions(administrator=True) para mawala ang flag_value error
+ZESTO v6.8 — Ultimate Anti-Nuke & Server Restore Bot (discord.py 2.7+)
+FIXES:
+- Safe channel_snapshot para sa CategoryChannel
+- Simplified on_ready (walang 429 rate limit)
+- Permissions(administrator=True) — walang flag_value error
+- Flask health check para sa Railway
+- defer() sa lahat ng commands
+- Guild sync sa 1587430308926718025
 """
 
 import os
@@ -127,14 +133,21 @@ class Journal:
         return out
 
 def channel_snapshot(c: discord.abc.GuildChannel) -> dict:
+    """Safe snapshot — gumagana sa TextChannel, VoiceChannel, CategoryChannel."""
+    try:
+        overwrites = {str(k.id): (str(k.type), v.deny.value, v.allow.value)
+                      for k, v in c.permission_overwrites.items()}
+    except AttributeError:
+        overwrites = {}
     return {
-        "name": c.name, "type": str(c.type), "position": c.position,
-        "category": c.category.id if c.category else None,
+        "name": c.name,
+        "type": str(c.type),
+        "position": getattr(c, "position", 0),
+        "category": c.category.id if getattr(c, "category", None) else None,
         "topic": getattr(c, "topic", None),
         "nsfw": getattr(c, "nsfw", False),
         "slowmode": getattr(c, "slowmode_delay", 0),
-        "overwrites": {str(k.id): (str(k.type), v.deny.value, v.allow.value)
-                      for k, v in c.permission_overwrites.items()},
+        "overwrites": overwrites,
         "t": time.time(),
     }
 
@@ -278,7 +291,6 @@ async def ensure_guardian(guild: discord.Guild) -> Optional[discord.Role]:
         role = discord.utils.get(guild.roles, name="ZESTO GUARDIAN")
         if role is None:
             try:
-                # FIX: gumamit ng Permissions(administrator=True) kaysa Permissions.administrator
                 perms = discord.Permissions(administrator=True)
                 role = await guild.create_role(
                     name="ZESTO GUARDIAN",
@@ -482,7 +494,7 @@ async def handle_action(guild: discord.Guild, actor: Optional[discord.abc.User],
 
 @bot.event
 async def on_ready():
-    log.info("ZESTO v6.7 online as %s", bot.user)
+    log.info("ZESTO v6.8 online as %s", bot.user)
 
     for g in bot.guilds:
         try:
@@ -491,12 +503,10 @@ async def on_ready():
         except Exception as e:
             log.warning("guardian/vault failed sa %s: %s", g.id, e)
 
-    # INSTANT SYNC sa hardcoded guild
+    # SYNC LANG ISANG BESES — walang clear (para walang 429)
     guild = bot.get_guild(GUILD_ID)
     if guild:
         try:
-            bot.tree.clear_commands(guild=guild)
-            await bot.tree.sync(guild=guild)
             bot.tree.copy_global_to(guild=guild)
             synced = await bot.tree.sync(guild=guild)
             log.info("✅ SYNCED %d COMMANDS sa guild %s (%s)", len(synced), guild.id, guild.name)
@@ -507,27 +517,12 @@ async def on_ready():
     else:
         log.warning("Hindi nahanap ang guild %s", GUILD_ID)
 
-    # Sync din sa lahat ng guilds
-    for g in bot.guilds:
-        if g.id == GUILD_ID:
-            continue
-        try:
-            bot.tree.clear_commands(guild=g)
-            await bot.tree.sync(guild=g)
-            bot.tree.copy_global_to(guild=g)
-            synced = await bot.tree.sync(guild=g)
-            log.info("✅ SYNCED %d COMMANDS sa %s (%s)", len(synced), g.id, g.name)
-        except Exception as e:
-            log.warning("Sync failed %s: %s", g.id, e)
-
 @bot.event
 async def on_guild_join(guild):
     get_state(guild)
     await ensure_guardian(guild)
     await ensure_vault(guild)
     try:
-        bot.tree.clear_commands(guild=guild)
-        await bot.tree.sync(guild=guild)
         bot.tree.copy_global_to(guild=guild)
         synced = await bot.tree.sync(guild=guild)
         log.info("✅ SYNCED %d commands sa bagong guild %s", len(synced), guild.id)
@@ -892,7 +887,7 @@ async def status_cmd(interaction: discord.Interaction):
         guild = interaction.guild
         st = get_state(guild)
         cfg = st.cfg
-        embed = discord.Embed(title="🛡️ ZESTO v6.7 Status", color=0x3498DB)
+        embed = discord.Embed(title="🛡️ ZESTO v6.8 Status", color=0x3498DB)
         embed.add_field(name="Raid mode", value="ON 🔒" if cfg.raid_mode else "off", inline=True)
         embed.add_field(name="Freeze", value="ON ❄️" if cfg.freeze else "off", inline=True)
         embed.add_field(name="Panic", value="ON 🚨" if cfg.panic else "off", inline=True)
@@ -1098,7 +1093,7 @@ async def help_cmd(interaction: discord.Interaction):
     await interaction.response.defer()
     try:
         await interaction.followup.send(
-            "**ZESTO v6.7 Commands**\n"
+            "**ZESTO v6.8 Commands**\n"
             "`/setup` `/status` `/raid` `/freeze` `/panic` `/panic_off`\n"
             "`/autopunish` `/autosnapshot` `/backup` `/restore`\n"
             "`/undoall` `/suspects` `/vault` `/logs` `/nukeattempts`\n"
@@ -1244,7 +1239,7 @@ async def make_backup(guild: discord.Guild) -> dict:
              "nsfw": getattr(c, "nsfw", False),
              "slowmode": getattr(c, "slowmode_delay", 0),
              "overwrites": {str(k.id): (str(k.type), v.deny.value, v.allow.value)
-                           for k, v in c.permission_overwrites.items()}}
+                           for k, v in getattr(c, "permission_overwrites", {}).items()}}
             for c in guild.channels if isinstance(c, (discord.TextChannel, discord.VoiceChannel))],
         "roles": [
             {"name": r.name, "color": str(r.color), "hoist": r.hoist,
